@@ -745,6 +745,12 @@ def validate_enhance_spec(spec: Any) -> dict[str, Any]:
                         or not math.isfinite(cut["radius"]) or cut["radius"] <= 0):
                     raise ProjectError("Cada corte de `collapse` requiere point [x, y, z], normal [x, y, z] no nula y radius positivo.")
                 item["collapse"].append({"point": list(cut["point"]), "normal": list(cut["normal"]), "radius": cut["radius"]})
+                optional_number(cut, "inset", 0, 0.2, item["collapse"][-1])
+            if hand.get("stump") not in (None, "collapse", "cap"):
+                raise ProjectError("`hands[].stump` debe ser `collapse` o `cap`.")
+            if "stump" in hand:
+                item["stump"] = hand["stump"]
+            optional_number(hand, "smooth_rim", 0, 40, item)
             if "skin_sample" in hand:
                 if not _finite_numbers(hand["skin_sample"], 3):
                     raise ProjectError("`hands[].skin_sample` debe ser un punto [x, y, z] sobre piel de la mano.")
@@ -854,6 +860,80 @@ def enhance_avatar3d(
         100, f"avatar3d-enhance-{uuid.uuid4().hex[:8]}",
     )
     return {**attached, "avatar": load_project(project_file)["avatar3d"], "enhancement": report}
+
+
+def split_materials_avatar3d(
+    project_path: str | Path,
+    *,
+    blender_path: str | None = None,
+    actor: str = "agent",
+    expected_mtime_ns: int | None = None,
+) -> dict[str, Any]:
+    """Split the main mesh of the project's GLB into named material regions (skin, hair, suit, gloves, boots).
+
+    Preparation for swapping clothes: the model looks the same, only the material slots change. The classification is
+    a heuristic of low confidence (texture colour plus dominant bone), so it is recorded with the hash of the avatar it
+    came from and the project goes back to ``needs_review``.
+    """
+    launcher = resolve_blender_launcher(blender_path)
+    if not launcher:
+        raise ProjectError("No encuentro Blender. Instálalo para usar `meshingupctl avatar3d split-materials`, o indica su ejecutable con --blender.")
+    project_file = Path(project_path).expanduser().resolve()
+    starting_mtime_ns = project_file.stat().st_mtime_ns
+    if expected_mtime_ns is not None and starting_mtime_ns != expected_mtime_ns:
+        raise ProjectError("El proyecto cambió desde que se abrió; recárgalo antes de separar materiales.")
+    data = load_project(project_file)
+    info = data.get("avatar3d", {})
+    if not isinstance(info, dict) or info.get("format") != "glb" or not info.get("rigged"):
+        raise ProjectError("Primero crea un rig en un GLB del proyecto.")
+    source = _project_relative_file(project_file, info.get("path", ""), "el GLB del avatar")
+    if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != info.get("sha256"):
+        raise ProjectError("El GLB del avatar falta o cambió desde que se abrió el proyecto; recárgalo antes de separar materiales.")
+    current = inspect_glb(source)
+    script = Path(__file__).with_name("blender_split_materials.py")
+    with tempfile.TemporaryDirectory(prefix=".meshingup-split-", dir=project_file.parent) as temporary_dir:
+        temporary = Path(temporary_dir)
+        output, report_path = temporary / "split.glb", temporary / "split.json"
+        command = _blender_command(launcher, script, project_file.parent, [str(source), str(output), str(report_path)])
+        try:
+            process = subprocess.run(command, capture_output=True, text=True, timeout=1800, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ProjectError(f"No pude ejecutar la separación en Blender: {exc}") from exc
+        if process.returncode != 0 or not output.is_file() or not report_path.is_file():
+            detail = (process.stderr or process.stdout or "Blender terminó sin generar el GLB.")[-3500:]
+            raise ProjectError("Falló la separación de materiales en Blender. La versión anterior sigue intacta. Detalle: " + detail)
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ProjectError(f"Blender generó el modelo, pero no pude leer su informe: {exc}") from exc
+        result = validate_glb(output)
+        missing_clips = sorted(set(current["animations"]) - set(result["animations"]))
+        missing_bones = sorted(set(current["human_bones"]) - set(result["human_bones"]))
+        missing_morphs = sorted(set(current["morph_targets"]) - set(result["morph_targets"]))
+        if result["errors"] or not result["rigged"] or missing_clips or missing_bones or missing_morphs:
+            raise ProjectError("El GLB con materiales separados no es válido: " + " ".join(
+                result["errors"] or [f"faltan clips {missing_clips}, huesos {missing_bones} o morphs {missing_morphs}."]))
+        if project_file.stat().st_mtime_ns != starting_mtime_ns:
+            raise ProjectError("El proyecto cambió mientras Blender trabajaba. No guardé el resultado; recárgalo e inténtalo de nuevo.")
+        enhancements = [item for item in info.get("enhancements", []) if isinstance(item, dict)] if isinstance(info.get("enhancements"), list) else []
+        enhancements.append({
+            "built_from_path": info.get("path", ""), "built_from_sha256": info.get("sha256", ""),
+            "request": {"material_regions": report.get("materials", [])}, "report": report, "reconstruction": True,
+        })
+        attached = attach_avatar(project_file, output, actor=actor, action="avatar3d_materials_split", extra_metadata={
+            "name": info.get("name", source.stem),
+            "source_path": info.get("source_path", ""),
+            "source_sha256": info.get("source_sha256", ""),
+            "rigging": info.get("rigging", {}),
+            **_repair_lineage(info),
+            "enhancements": enhancements,
+        })
+    update_workflow(
+        project_file, "needs_review", "avatar3d_review",
+        "Materiales separados por región (piel, pelo, traje, guantes, botas) con una heurística de confianza baja. Revisa las regiones en evidencias antes de usarlas para cambiar ropa.",
+        100, f"avatar3d-split-materials-{uuid.uuid4().hex[:8]}",
+    )
+    return {**attached, "avatar": load_project(project_file)["avatar3d"], "material_regions": report}
 
 
 def _repair_lineage(avatar: dict[str, Any]) -> dict[str, Any]:

@@ -241,6 +241,45 @@ def add_secondary_bones(spec):
 # --------------------------------------------------------------------------
 # Hands: flatten the fused finger block and add separate fingers with bones.
 # --------------------------------------------------------------------------
+def cap_stump(removed, skin_uv, smooth_rim=0):
+    """Drop the faces of the fused finger block (any vertex in `removed`) and close the opening with a flat skin-coloured cap.
+
+    Vertex indices do not change (the removed vertices stay behind as loose points the exporter ignores), so the arrays
+    built earlier remain valid; the glove keeps its own rim instead of stretching towards a collapsed plate.
+    """
+    import bmesh
+    work = bmesh.new()
+    work.from_mesh(mesh)
+    work.verts.ensure_lookup_table()
+    doomed = [face for face in work.faces if any(removed[vertex.index] for vertex in face.verts)]
+    rim = {vertex.index for face in doomed for vertex in face.verts if not removed[vertex.index]}
+    bmesh.ops.delete(work, geom=doomed, context="FACES_ONLY")
+    work.edges.ensure_lookup_table()
+    boundary = [edge for edge in work.edges if edge.is_boundary and all(vertex.index in rim for vertex in edge.verts)]
+    # The source rim is torn (spikes and notches): smooth the rim loop with a Taubin filter (no shrinking) before capping.
+    neighbours = {}
+    for edge in boundary:
+        a, b = edge.verts
+        neighbours.setdefault(a.index, []).append(b)
+        neighbours.setdefault(b.index, []).append(a)
+    ring = [work.verts[index] for index, items in neighbours.items() if len(items) == 2]
+    for _ in range(max(0, smooth_rim)):
+        for factor in (0.5, -0.53):
+            moved = {vertex.index: vertex.co + factor * (sum((n.co for n in neighbours[vertex.index]), Vector()) / 2 - vertex.co) for vertex in ring}
+            for vertex in ring:
+                vertex.co = moved[vertex.index]
+    filled = bmesh.ops.holes_fill(work, edges=boundary, sides=256)["faces"]
+    triangles = bmesh.ops.triangulate(work, faces=filled)["faces"]
+    uv = work.loops.layers.uv.active
+    for face in triangles:
+        face.smooth = True
+        for loop in face.loops:
+            loop[uv].uv = skin_uv
+    work.to_mesh(mesh)
+    work.free()
+    mesh.update()
+
+
 def add_hands(hands):
     global positions
     existing = {bone.name for bone in armature.data.bones}
@@ -287,6 +326,8 @@ def add_hands(hands):
             # Onto the cut plane, then under the nearest finger: the stump ends inside the finger bases and the
             # skin between the cut and the fingers stretches into a short web instead of a flat plate.
             flat = point + relative[selected] - np.outer(along[selected], normal)
+            # `inset` pushes the stump back along the cut normal, into the glove or sleeve, so only the fingers show.
+            inset = float(cut.get("inset", 0.0))
             centres, reaches = [], []
             for finger in fingers:
                 start, direction = np.array(finger["points"][0], dtype=float), np.array(finger["points"][1], dtype=float) - np.array(finger["points"][0], dtype=float)
@@ -303,10 +344,19 @@ def add_hands(hands):
                 distance = np.maximum(distances[rows_index, nearest_finger], 1e-12)
                 scale = np.minimum(1.0, reaches[nearest_finger] / distance)
                 flat = centres[nearest_finger] + offsets[rows_index, nearest_finger] * scale[:, None]
-            positions[selected] = flat
+            if hand.get("stump") != "cap":
+                positions[selected] = flat - normal * inset
             collapsed |= selected
-        for index in np.where(collapsed)[0]:
-            mesh.vertices[int(index)].co = inverse_world @ Vector(positions[int(index)])
+        if hand.get("stump") == "cap":
+            cap_stump(collapsed, skin_uv, int(hand.get("smooth_rim", 0)))
+            # The mesh data was rebuilt: the UV layer handle and the vertex -> loop map must be read again.
+            uv_layer = mesh.uv_layers.active
+            first_loop = {}
+            for loop in mesh.loops:
+                first_loop.setdefault(loop.vertex_index, loop.index)
+        else:
+            for index in np.where(collapsed)[0]:
+                mesh.vertices[int(index)].co = inverse_world @ Vector(positions[int(index)])
         palm_normal = None
         if hand.get("palm_normal"):
             palm_normal = np.array(hand["palm_normal"], dtype=float)
