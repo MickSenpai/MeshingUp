@@ -36,7 +36,7 @@ from .export import export_bundle
 from .rig import generate_layer_mesh, render_project_pose, sample_clip, sample_layer_visibility, set_vertex_weight, solve_two_bone_ik
 from .decomposition import decompose_project_with_see_through
 from .behavior import BehaviorRuntime, BEHAVIOR_STATES, motion_event_from_agent
-from .avatar3d import ANIMATION_PRESETS, analyze_avatar_parts, create_avatar_project, animate_avatar3d, enhance_avatar3d, attach_avatar, auto_prepare_avatar, autorig_glb, repair_avatar_mesh, validate_project_avatar, validate_glb, validate_vrm
+from .avatar3d import ANIMATION_PRESETS, analyze_avatar_parts, create_avatar_project, animate_avatar3d, enhance_avatar3d, split_materials_avatar3d, attach_avatar, auto_prepare_avatar, autorig_glb, repair_avatar_mesh, validate_project_avatar, validate_glb, validate_vrm
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -223,6 +223,9 @@ def _parser() -> argparse.ArgumentParser:
     avatar_enhance.add_argument("project")
     avatar_enhance.add_argument("--spec", required=True, help="Archivo JSON con `face`, `hands` y/o `secondary_bones` en coordenadas Blender del modelo.")
     avatar_enhance.add_argument("--blender", help="Ruta al ejecutable Blender; si se omite, detecta PATH o Flatpak.")
+    avatar_split = avatar_sub.add_parser("split-materials", help="Separa la malla principal en materiales por región (piel, pelo, traje, guantes, botas) como preparación para cambiar ropa; heurística de confianza baja que queda registrada como reconstrucción.")
+    avatar_split.add_argument("project")
+    avatar_split.add_argument("--blender", help="Ruta al ejecutable Blender; si se omite, detecta PATH o Flatpak.")
     avatar_parts = avatar_sub.add_parser("analyze-parts", help="Detecta islas extraíbles y propone regiones corporales en un GLB usando Blender.")
     avatar_parts.add_argument("project")
     avatar_parts.add_argument("--blender", help="Ruta al ejecutable Blender; si se omite, lo busca en PATH.")
@@ -422,6 +425,8 @@ def main() -> None:
             except (OSError, ValueError) as exc:
                 raise ProjectError("No pude leer la solicitud JSON de mejora.") from exc
             _emit(enhance_avatar3d(args.project, spec, blender_path=args.blender, actor="agent"))
+        elif args.command == "avatar3d" and args.avatar_action == "split-materials":
+            _emit(split_materials_avatar3d(args.project, blender_path=args.blender, actor="agent"))
         elif args.command == "avatar3d" and args.avatar_action == "repair":
             _emit(repair_avatar_mesh(args.project, blender_path=args.blender, min_island_vertices=args.min_island_vertices, actor="agent"))
         elif args.command == "avatar3d" and args.avatar_action == "auto":

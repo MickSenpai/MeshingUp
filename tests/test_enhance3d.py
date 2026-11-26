@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from meshingup.agent3d import contract, validate_shots
-from meshingup.avatar3d import animate_avatar3d, create_avatar_project, enhance_avatar3d, finger_bone_names, inspect_glb, validate_enhance_spec, validate_project_avatar
+from meshingup.avatar3d import animate_avatar3d, create_avatar_project, enhance_avatar3d, finger_bone_names, inspect_glb, split_materials_avatar3d, validate_enhance_spec, validate_project_avatar
 from meshingup.project import ProjectError, load_project, save_project
 
 
@@ -65,6 +65,18 @@ class HandsSpecTests(unittest.TestCase):
         self.assertEqual(finger_bone_names("leftIndex"), ["leftIndexProximal", "leftIndexIntermediate", "leftIndexDistal"])
         self.assertEqual(finger_bone_names("rightThumb"), ["rightThumbMetacarpal", "rightThumbProximal", "rightThumbDistal"])
 
+    def test_accepts_cap_stump_with_inset_and_rim_smoothing(self):
+        cut = dict(HANDS[0]["collapse"][0], inset=0.012)
+        clean = validate_enhance_spec({"hands": [dict(HANDS[0], collapse=[cut], stump="cap", smooth_rim=12)]})["hands"][0]
+        self.assertEqual((clean["stump"], clean["smooth_rim"], clean["collapse"][0]["inset"]), ("cap", 12, 0.012))
+        self.assertNotIn("stump", validate_enhance_spec({"hands": HANDS})["hands"][0])
+
+    def test_rejects_malformed_stump_options(self):
+        for value in (dict(HANDS[0], stump="melt"), dict(HANDS[0], smooth_rim=-1),
+                      dict(HANDS[0], collapse=[dict(HANDS[0]["collapse"][0], inset=-0.01)])):
+            with self.subTest(value=value), self.assertRaises(ProjectError):
+                validate_enhance_spec({"hands": [value]})
+
     def test_rejects_malformed_hands(self):
         invalid = [
             [], [{"bone": "head", "fingers": []}], [dict(HANDS[0], bone="1x")],
@@ -96,6 +108,49 @@ class HandsSpecTests(unittest.TestCase):
                 enhance_avatar3d(project, {"hands": HANDS}, blender_path=fake_blender)
             with self.assertRaisesRegex(ProjectError, "no contiene el hueso `leftHand`"):
                 enhance_avatar3d(project, {"hands": [dict(HANDS[0], bone="leftHand", fingers=[dict(FINGER, name="leftRing")])]}, blender_path=fake_blender)
+
+
+class SplitMaterialsTests(unittest.TestCase):
+    def test_fails_clearly_without_blender_and_leaves_the_project_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "model.glb"
+            write_glb(model, rigged_document())
+            project = root / "p.meshingup"
+            create_avatar_project(model, project)
+            before = project.read_bytes()
+            with self.assertRaisesRegex(ProjectError, "Blender"):
+                split_materials_avatar3d(project, blender_path=str(root / "no-blender"))
+            self.assertEqual(project.read_bytes(), before)
+
+    def test_records_a_low_confidence_reconstruction_and_goes_back_to_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "model.glb"
+            write_glb(model, rigged_document())
+            project = root / "p.meshingup"
+            create_avatar_project(model, project)
+            # A stand-in for Blender: copies the source and writes the report the real script would write.
+            fake = root / "fake-blender"
+            fake.write_text('#!/bin/sh\nset -e\nshift $(( $# - 3 ))\ncp "$1" "$2"\n'
+                            'echo \'{"method": "texture_colour_and_bone_region_v1", "confidence": "low", "materials": ["Meido · piel", "Meido · traje"]}\' > "$3"\n')
+            fake.chmod(0o755)
+            result = split_materials_avatar3d(project, blender_path=str(fake))
+            entry = result["avatar"]["enhancements"][-1]
+            self.assertTrue(entry["reconstruction"])
+            self.assertEqual(entry["request"], {"material_regions": ["Meido · piel", "Meido · traje"]})
+            self.assertEqual(entry["built_from_sha256"], load_project(project)["avatar3d"]["enhancements"][-1]["built_from_sha256"])
+            self.assertEqual(load_project(project)["status"], "needs_review")
+
+    def test_refuses_when_the_project_changed_since_it_was_opened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "model.glb"
+            write_glb(model, rigged_document())
+            project = root / "p.meshingup"
+            create_avatar_project(model, project)
+            with self.assertRaisesRegex(ProjectError, "cambió"):
+                split_materials_avatar3d(project, blender_path=str(root / "x"), expected_mtime_ns=1)
 
 
 class MorphKeyframeTests(unittest.TestCase):
